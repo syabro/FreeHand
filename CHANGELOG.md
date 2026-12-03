@@ -12,6 +12,7 @@ All notable changes to Freehand are recorded here. The format follows
 - Custom connections pre-fill model limits from an offline, bundled models.dev catalog when choosing or typing a
   model ID. Automatic limits are saved per model; manual overrides stay intact. `freehand models --sync` also
   refreshes output limits and capabilities (#47).
+- Interactive Freehand sends agent status and a short reply preview to terminal stdout via OSC 7501.
 - Linux x86_64 RPM desktop packages for installation with dnf on Fedora, built and published alongside AppImage and deb.
 - Optional Responses processing tiers in Settings → Models, with connection defaults and per-model overrides;
   explicitly selected tiers are forwarded unchanged, while an unset tier leaves requests unchanged (#32).
