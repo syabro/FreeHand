@@ -1580,7 +1580,7 @@ class Interactive:
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
         try:
-            if self.log is not None and os.environ.get("HC_TERMINAL_ID"):
+            if sys.stdout.isatty():
                 self._status_output = sys.stdout
             self.report_agent_status("idle")
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
@@ -1882,7 +1882,7 @@ class Interactive:
 
     def report_agent_status(self, state: Literal["idle", "working", "done", "blocked", "error", "clear"],
                             summary: str = "") -> None:
-        """OSC 7501 reports to herdr-core, outside the screen log and the conversation."""
+        """Write OSC 7501 directly to the terminal, outside the screen log."""
         output = self._status_output
         if output is not None:
             payload = f"state={state}"
