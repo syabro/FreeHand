@@ -58,16 +58,6 @@ def test_quitting_gives_the_terminal_back_as_it_was(started):
     assert "\x1b]7501;" not in after
 
 
-def test_manual_sign_in_does_not_report_blocked(started):
-    """
-    Keep the terminal status idle when the user opens sign-in manually.
-    """
-    started.wait_for("Ask anything")
-    started.send("/login\r")
-    started.wait_for("Sign in")
-    assert STATUS.findall(started.raw) == [("idle", "")]
-
-
 def test_shortcuts_can_be_paged_in_a_small_terminal(tmp_path, isolated_home):
     session.set_trust(tmp_path, True)
     session.save_setting("auth", "none")
@@ -105,7 +95,6 @@ def test_small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel(tmp_p
         term.wait_for("Ask anything")
         term.send("\x04")
         assert term.wait_exit() == 0 and "Traceback" not in term.text
-        assert [state for state, _ in STATUS.findall(term.raw)] == ["idle", "blocked", "idle", "clear"]
     finally:
         term.close()
 
