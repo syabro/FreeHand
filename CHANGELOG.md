@@ -16,6 +16,7 @@ All notable changes to Freehand are recorded here. The format follows
 - Linux x86_64 RPM desktop packages for installation with dnf on Fedora, built and published alongside AppImage and deb.
 - Optional Responses processing tiers in Settings → Models, with connection defaults and per-model overrides;
   explicitly selected tiers are forwarded unchanged, while an unset tier leaves requests unchanged (#32).
+- Terminal tabs and windows show the current Freehand session name.
 
 ### Fixed
 - Chat Completions normalizes malformed and alternate image blocks on send without rewriting the transcript;
