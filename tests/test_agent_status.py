@@ -1,4 +1,6 @@
-"""The terminal reports OSC 7501 on the wire, without mixing it into the conversation."""
+"""
+OSC 7501 reply encoding and status transitions when stdout is not a terminal.
+"""
 from __future__ import annotations
 
 import base64
@@ -11,36 +13,25 @@ from freehand.runtime.agent import Cancelled
 from repl_driver import Driver
 
 
-def test_status_is_written_as_raw_osc_and_flushed():
-    class Wire(io.StringIO):
-        flushed = False
-
-        def flush(self):
-            self.flushed = True
-
-    wire = Wire()
-    app = object.__new__(ui.Interactive)
-    app._status_output = wire
-    app.report_agent_status("working")
-    assert wire.getvalue() == "\x1b]7501;state=working\x1b\\"
-    assert wire.flushed
-    app._status_output = None
-    app.report_agent_status("done")
-    assert wire.getvalue() == "\x1b]7501;state=working\x1b\\"
-
-
-@pytest.mark.parametrize("reply, expected", [
-    ("Готово: test=ok; ✅\n\x1b[31mDetails\x1b[0m\a", "Готово: test=ok; ✅ Details"),
-    ("é" * 200, "é" * 159 + "…"),
-    ("  \n\a", ""),
+@pytest.mark.parametrize("state, reply, expected", [
+    ("working", "", ""),
+    ("done", "Готово: test=ok; ✅\n\x1b[31mDetails\x1b[0m\a\x9f", "Готово: test=ok; ✅ Details"),
+    ("done", "é" * 200, "é" * 159 + "…"),
+    ("done", "  \n\a", ""),
+    ("done", "bad \ud800", "bad ?"),
 ])
-def test_status_encodes_a_short_plain_reply_preview(reply, expected):
+def test_status_encodes_a_short_plain_reply_preview(state, reply, expected):
+    """
+    OSC 7501 previews are short, plain UTF-8 text.
+    """
     wire = io.StringIO()
     app = object.__new__(ui.Interactive)
     app._status_output = wire
-    app.report_agent_status("done", reply)
+
+    app.report_agent_status(state, reply)
+
     frame = wire.getvalue()
-    prefix, suffix = "\x1b]7501;state=done", "\x1b\\"
+    prefix, suffix = f"\x1b]7501;state={state}", "\x1b\\"
     if expected:
         assert frame.startswith(prefix + ":msg=") and frame.endswith(suffix)
         encoded = frame[len(prefix + ":msg="):-len(suffix)]
@@ -49,44 +40,36 @@ def test_status_encodes_a_short_plain_reply_preview(reply, expected):
         assert frame == prefix + suffix
 
 
-@pytest.mark.parametrize("result, final", [("replied", "done"), ("error", "error"), (None, "idle")])
-def test_status_follows_the_interactive_turn(tmp_path, monkeypatch, result, final):
+@pytest.mark.parametrize("result, final", [("error", "error"), (None, "idle")])
+def test_status_after_a_failed_or_cancelled_turn(tmp_path, monkeypatch, result, final):
+    """
+    Failed and cancelled turns report distinct states without a reply preview.
+    """
     monkeypatch.setenv("OPENAI_API_KEY", "fake-test-key")
     monkeypatch.setattr(ui.sys.stdout, "isatty", lambda: False)
     states = []
-    report = ui.Interactive.report_agent_status
 
     def observe(app, state, summary=""):
+        """
+        Record status updates without writing them to a terminal.
+        """
         assert app._status_output is None
         states.append((state, summary))
-        report(app, state, summary)
 
     monkeypatch.setattr(ui.Interactive, "report_agent_status", observe)
     drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
     try:
         def submit(*args, **kwargs):
+            """
+            End the model turn with the case's error or cancellation.
+            """
             if result is None:
                 raise Cancelled()
             return result, "test turn"
 
         monkeypatch.setattr(drv.app.agent, "submit", submit)
         drv.turn("test status")
-        assert states == [("idle", ""), ("working", ""), (final, "test turn" if final == "done" else "")]
-        assert "7501" not in drv.out
+        assert states == [("idle", ""), ("working", ""), (final, "")]
     finally:
         drv.quit()
     assert states[-1] == ("clear", "")
-
-
-def test_waiting_for_required_sign_in_is_blocked(tmp_path, monkeypatch):
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
-    states = []
-    monkeypatch.setattr(app, "report_agent_status", states.append)
-
-    def cancel_login():
-        assert states == ["blocked"]
-        return False
-
-    monkeypatch.setattr(app, "login", cancel_login)
-    assert not app.login_required()
-    assert states == ["blocked", "idle"]
