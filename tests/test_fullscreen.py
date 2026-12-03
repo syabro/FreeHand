@@ -8,6 +8,7 @@ import pytest
 from fakes import FakeResponses, say
 from freehand import session
 from pty_driver import Pty, environment
+from repl_driver import wait_until
 
 
 @pytest.fixture
@@ -43,6 +44,38 @@ def test_quitting_gives_the_terminal_back_as_it_was(started):
     # what was said stays in the scrollback, written out once the alternate screen is gone
     after = re.sub(r"\x1b\[[0-9;?]*[@-~]", "", started.raw.rsplit("\x1b[?1049l", 1)[-1])
     assert "› hi" in after and "hello hello" in after and after.index("hello") < after.index("Session saved")
+
+
+def test_terminal_title_follows_the_session(tmp_path, isolated_home):
+    d = session.create(tmp_path, interactive=True)
+    session.set_title(d, "Проект: \x1b[31mпроверка\x1b[0m\x9c")
+    term = Pty(["--resume", d.name], tmp_path, environment(tmp_path, isolated_home, OPENAI_API_KEY="sk-test"))
+    try:
+        wait_until(lambda: "\x1b]2;Проект: проверка\x07" in term.raw, what="the saved title")
+        term.wait_for("Ask anything")
+        term.send("/rename Новое имя\r")
+        wait_until(lambda: "\x1b]2;Новое имя\x07" in term.raw, what="the renamed title")
+        term.send("/new\r")
+        wait_until(lambda: "\x1b]2;Freehand\x07" in term.raw, what="the unnamed session title")
+        term.send("\x04")
+        assert term.wait_exit() == 0
+        assert "\x1b]2;\x07" in term.raw
+    finally:
+        term.close()
+
+
+def test_terminal_title_updates_after_the_first_reply(tmp_path, isolated_home):
+    session.set_trust(tmp_path, True)
+    srv = FakeResponses([[say("The answer")], [say("A short session title")]])
+    session.save_setting("api_base", srv.url)
+    term = Pty([], tmp_path, environment(tmp_path, isolated_home, OPENAI_API_KEY="sk-test"))
+    try:
+        term.wait_for("Ask anything")
+        term.send("hello\r")
+        wait_until(lambda: "\x1b]2;A short session title\x07" in term.raw, what="the generated title")
+    finally:
+        term.close()
+        srv.close()
 
 
 def test_shortcuts_can_be_paged_in_a_small_terminal(tmp_path, isolated_home):

@@ -1214,6 +1214,7 @@ class Interactive:
         self.renderer.live_blocks = self.logc is not None
         self.renderer.logc = self.logc
         self.pt_input, self.pt_output = pt_input, pt_output
+        self._title_active = False
         self.prompt: tui.InputArea | None = None
         self.worker: threading.Thread | None = None
         self.busy = False
@@ -1259,6 +1260,22 @@ class Interactive:
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        self.update_terminal_title()
+
+    def update_terminal_title(self, session_dir: Path | None = None) -> None:
+        """Show the current session's name on the terminal tab."""
+        with self.queue_lock:
+            if not self._title_active or (session_dir is not None and session_dir != self.dir):
+                return
+            with contextlib.suppress(OSError):
+                title = str(session.info(self.dir).get("title") or "")
+                title = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", ESCAPES.sub("", title))
+                self.pt_output.set_title(session.clip_title(" ".join(title.split()), limit=160) or "Freehand")
+                self.pt_output.flush()
+
+    def auto_title_session(self, session_dir: Path) -> None:
+        if session.auto_title(session_dir):
+            self.update_terminal_title(session_dir)
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
@@ -1578,6 +1595,8 @@ class Interactive:
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
         try:
+            self._title_active = sys.stdout.isatty()
+            self.update_terminal_title()
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
                 try:
@@ -1586,6 +1605,12 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            with self.queue_lock:
+                if self._title_active:
+                    self._title_active = False
+                    with contextlib.suppress(OSError):
+                        self.pt_output.clear_title()
+                        self.pt_output.flush()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1962,7 +1987,7 @@ class Interactive:
             self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(elapsed)}", "dim")))
             if not getattr(self, "titling", False) and session.auto_titles():
                 self.titling = True                       # one try per session opened: a failed one is not repeated
-                threading.Thread(target=session.auto_title, args=(self.dir,), name="freehand-title", daemon=True).start()
+                threading.Thread(target=self.auto_title_session, args=(self.dir,), name="freehand-title", daemon=True).start()
         self.notify(elapsed, status)
         window = self.agent.cfg.get("context_window")
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
@@ -2387,6 +2412,7 @@ class Interactive:
         elif cmd == "/rename":
             if arg:
                 session.set_title(self.dir, arg)
+                self.update_terminal_title()
                 self.say(f"Renamed: {arg}", "dim")
             else:
                 self.say("Usage: /rename <title>", "dim")
