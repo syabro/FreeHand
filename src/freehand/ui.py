@@ -7,7 +7,6 @@ under `⎿`, edits as coloured diffs, and the model's context edits. Interactive
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import difflib
 import json
@@ -20,7 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
 from rich import box
 from rich._loop import loop_first
@@ -43,6 +42,7 @@ from freehand import __version__, brand, cli, export, hooks, inputs, meter, sess
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotError, Snapshots
+from freehand.terminal_status import TerminalStatus
 from freehand.terminal_theme import TerminalTheme
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -1217,8 +1217,8 @@ class Interactive:
         self.pt_input, self.pt_output = pt_input, pt_output
         self.prompt: tui.InputArea | None = None
         self.worker: threading.Thread | None = None
+        self.terminal_status = TerminalStatus()
         self.busy = False
-        self._status_output: TextIO | None = None
         self.stopping = False
         self.quit_requested = False
         self.turns_started = 0
@@ -1580,9 +1580,7 @@ class Interactive:
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
         try:
-            self._status_output = sys.stdout if sys.stdout.isatty() else None
-            self.report_agent_status("idle")
-
+            self.terminal_status.open(sys.stdout)
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
                 try:
@@ -1591,11 +1589,7 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
-            # A worker can outlive the join timeout. Its final status must not follow clear.
-            with self.queue_lock:
-                self.report_agent_status("clear")
-                self._status_output = None
-
+            self.terminal_status.close()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1807,18 +1801,14 @@ class Interactive:
         self.turns_started += 1
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
-
-        self.report_agent_status("working")
+        self.terminal_status.start_turn()
 
         def work() -> None:
-            reply = None
-
             try:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    result = self.send(message, attached)
-                    if result is None:
+                    if not self.send(message, attached):
                         break
                     attached = []
                     with self.queue_lock:
@@ -1828,17 +1818,12 @@ class Interactive:
                     message = "\n\n".join(leftovers) if leftovers else None
                     if message:
                         self.renderer.user(message)
-                    else:
-                        reply = result
             finally:
                 with self.queue_lock:
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
-                    if reply is None:
-                        self.report_agent_status("clear")
-                    else:
-                        self.report_agent_status("done", reply)
+                    self.terminal_status.finish_turn()
                     self.busy = False
                 self.refresh()
 
@@ -1888,16 +1873,6 @@ class Interactive:
             self.refresh()
             return self.queued.pop()
 
-    def report_agent_status(self, state: str, reply: str = "") -> None:
-        """Send an OSC 7501 status to the terminal outside the screen log."""
-        if self._status_output is None:
-            return
-        preview = encode_status_preview(reply)
-        message = f":msg={preview}" if preview else ""
-        with contextlib.suppress(OSError):
-            self._status_output.write(f"\x1b]7501;state={state}{message}\x1b\\")
-            self._status_output.flush()
-
     def notify(self, elapsed: float, status: str) -> None:
         """After a turn longer than 30 s: the terminal bell, or a macOS notification with "notify": "system"."""
         mode = str(session.load_settings().get("notify", "bell"))
@@ -1917,8 +1892,9 @@ class Interactive:
             app.invalidate()
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> str | None:
-        """Run one turn (in the working thread). Return the reply, or None if interrupted or failed."""
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
+        """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
+        self.terminal_status.remember_reply(None)
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
 
@@ -1957,21 +1933,21 @@ class Interactive:
             self.wait_stage(cut=True)
             self.renderer.interrupted()
             self.return_pending()
-            return None
+            return False
         except SessionBusy as exc:
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(str(exc), style="err"))
-            return None
+            return False
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
-            return None
+            return False
         ready.wait()
         self.agent.tools_gate = None
         if self.snaps.disabled and not self.snap_warned:
@@ -1999,7 +1975,9 @@ class Interactive:
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
                                  "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
-        return summary if status in ("replied", "done") else None
+        replied = status in ("replied", "done")
+        self.terminal_status.remember_reply(summary if replied else None)
+        return replied
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
     def set_session_config(self, key: str, value: Any) -> None:
@@ -3110,11 +3088,3 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     # one line, which the terminal wraps if it must: rich broke it before "session", leaving a " ·" at the end
     console.print(Text(f"{status_text(agent)} · {status} · session {session_dir}", style="dim"), soft_wrap=True)
     return rc, str(summary or "")
-
-
-def encode_status_preview(reply: str) -> str:
-    """Encode a short, control-free reply as base64 for the OSC 7501 msg field."""
-    plain = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", ESCAPES.sub("", reply))
-    preview = session.clip_title(" ".join(plain.split()), limit=160)
-    # A lone surrogate from a JSON response must not interrupt turn cleanup.
-    return base64.b64encode(preview.encode("utf-8", errors="replace")).decode("ascii")
