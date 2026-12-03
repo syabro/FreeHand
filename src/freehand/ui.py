@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Literal, TextIO
+from typing import Any, TextIO
 
 from rich import box
 from rich._loop import loop_first
@@ -1181,11 +1181,6 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
     return None
 
 
-TurnEnd = Literal["done", "idle", "error"]
-
-AgentStatus = Literal[TurnEnd, "working", "blocked", "clear"]
-
-
 class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
@@ -1585,9 +1580,7 @@ class Interactive:
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
         try:
-            if sys.stdout.isatty():
-                self._status_output = sys.stdout
-
+            self._status_output = sys.stdout if sys.stdout.isatty() else None
             self.report_agent_status("idle")
 
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
@@ -1639,7 +1632,7 @@ class Interactive:
             while True:
                 if self.setup_due:                      # nothing to sign a request with: offer the ways to get it
                     self.setup_due = False
-                    self.ask_to_sign_in()
+                    self.login()
                     continue
                 prefill, self.prefill = self.prefill, ""
                 try:
@@ -1737,7 +1730,7 @@ class Interactive:
             return None
         if not self.busy and session.credentials_problem(self.agent.cfg):
             self.prefill = text                       # the message waits in the input while the person signs in
-            if self.ask_to_sign_in():
+            if self.login():
                 self.say("Your message is back in the input: Enter sends it.", "dim")
             return None
         model_text, images, labels, problems = self.compose(model_text or text)
@@ -1818,18 +1811,15 @@ class Interactive:
         self.report_agent_status("working")
 
         def work() -> None:
-            state: TurnEnd = "error"
-            summary = ""
+            reply = None
 
             try:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    state, summary = self.send(message, attached)
-                    if state != "done":
-                        # Do not send queued messages after an interruption or failure.
+                    result = self.send(message, attached)
+                    if result is None:
                         break
-
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
@@ -1838,12 +1828,17 @@ class Interactive:
                     message = "\n\n".join(leftovers) if leftovers else None
                     if message:
                         self.renderer.user(message)
+                    else:
+                        reply = result
             finally:
                 with self.queue_lock:
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
-                    self.report_agent_status(state, summary)
+                    if reply is None:
+                        self.report_agent_status("clear")
+                    else:
+                        self.report_agent_status("done", reply)
                     self.busy = False
                 self.refresh()
 
@@ -1893,25 +1888,15 @@ class Interactive:
             self.refresh()
             return self.queued.pop()
 
-    def report_agent_status(self, state: AgentStatus, summary: str = "") -> None:
-        """
-        Tell the terminal what the agent is doing and, on completion, preview its reply.
-        """
-        output = self._status_output
-        if output is None:
-            # stdout is not a terminal, or the session has ended.
+    def report_agent_status(self, state: str, reply: str = "") -> None:
+        """Send an OSC 7501 status to the terminal outside the screen log."""
+        if self._status_output is None:
             return
-
-        payload = f"state={state}"
-        encoded = encode_status_preview(summary)
-
-        if encoded:
-            # OSC 7501 expects text fields in base64, not literal text after msg=.
-            payload += f":msg={encoded}"
-
+        preview = encode_status_preview(reply)
+        message = f":msg={preview}" if preview else ""
         with contextlib.suppress(OSError):
-            output.write(f"\x1b]7501;{payload}\x1b\\")
-            output.flush()
+            self._status_output.write(f"\x1b]7501;state={state}{message}\x1b\\")
+            self._status_output.flush()
 
     def notify(self, elapsed: float, status: str) -> None:
         """After a turn longer than 30 s: the terminal bell, or a macOS notification with "notify": "system"."""
@@ -1932,10 +1917,8 @@ class Interactive:
             app.invalidate()
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> tuple[TurnEnd, str]:
-        """
-        Run one turn (in the working thread). Return its status and reply if it finished.
-        """
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> str | None:
+        """Run one turn (in the working thread). Return the reply, or None if interrupted or failed."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
 
@@ -1974,21 +1957,21 @@ class Interactive:
             self.wait_stage(cut=True)
             self.renderer.interrupted()
             self.return_pending()
-            return "idle", ""
+            return None
         except SessionBusy as exc:
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(str(exc), style="err"))
-            return "error", ""
+            return None
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
-            return "error", ""
+            return None
         ready.wait()
         self.agent.tools_gate = None
         if self.snaps.disabled and not self.snap_warned:
@@ -2016,7 +1999,7 @@ class Interactive:
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
                                  "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
-        return ("done", summary) if status in ("replied", "done") else ("error", "")
+        return summary if status in ("replied", "done") else None
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
     def set_session_config(self, key: str, value: Any) -> None:
@@ -2471,17 +2454,6 @@ class Interactive:
         return {k: self.agent.cfg.get(k) for k in PERMISSION_KEYS if k in self.agent.cfg}
 
     # ---- signing in and out ---------------------------------------------------------------------------------------- #
-    def ask_to_sign_in(self) -> bool:
-        """
-        Ask for the credentials needed to send a message and report the wait to the terminal.
-        """
-        self.report_agent_status("blocked")
-
-        try:
-            return self.login()
-        finally:
-            self.report_agent_status("idle")
-
     def login(self) -> bool:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
@@ -3140,13 +3112,9 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     return rc, str(summary or "")
 
 
-def encode_status_preview(summary: str) -> str:
-    """
-    Clean up a reply and encode its preview for the OSC 7501 msg field.
-    """
-    # Receivers can reject control characters after decoding the text.
-    plain = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", ESCAPES.sub("", summary))
+def encode_status_preview(reply: str) -> str:
+    """Encode a short, control-free reply as base64 for the OSC 7501 msg field."""
+    plain = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", ESCAPES.sub("", reply))
     preview = session.clip_title(" ".join(plain.split()), limit=160)
-
-    # JSON can contain a lone surrogate. It must not break turn cleanup.
+    # A lone surrogate from a JSON response must not interrupt turn cleanup.
     return base64.b64encode(preview.encode("utf-8", errors="replace")).decode("ascii")
