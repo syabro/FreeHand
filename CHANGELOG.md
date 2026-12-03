@@ -9,6 +9,7 @@ All notable changes to Freehand are recorded here. The format follows
 ### Added
 - Interactive Freehand sends agent status and a short reply preview to terminal stdout via OSC 7501.
 - Linux x86_64 RPM desktop packages for installation with dnf on Fedora, built and published alongside AppImage and deb.
+- Terminal tabs and windows show the current Freehand session name.
 
 ### Fixed
 - The READMEs list the deb and rpm Linux installers next to the AppImage, matching what releases publish.
