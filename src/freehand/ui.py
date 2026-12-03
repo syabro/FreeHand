@@ -1975,9 +1975,11 @@ class Interactive:
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
                                  "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
-        replied = status in ("replied", "done")
-        self.terminal_status.remember_reply(summary if replied else None)
-        return replied
+        if status not in ("replied", "done"):
+            return False
+
+        self.terminal_status.remember_reply(summary)
+        return True
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
     def set_session_config(self, key: str, value: Any) -> None:
