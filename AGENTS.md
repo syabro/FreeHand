@@ -42,3 +42,12 @@ uv run pytest -q tests/test_runtime.py -k <name>   # one test
 - Commit only your own changes; leave unrelated or pre-existing changes untouched unless explicitly asked to
   include them.
 - Do not push or tag unless asked.
+
+---
+
+## Personal overrides
+
+The personal rules below take precedence over conflicting upstream guidance in this file.
+
+- Use the `/personal-build` skill (`~/.agents/skills/personal-build/SKILL.md`) for development in this checkout.
+- Keep this section on the personal branch only. Do not include it in upstream pull requests.
