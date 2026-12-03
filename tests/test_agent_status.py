@@ -52,12 +52,11 @@ def test_status_encodes_a_short_plain_reply_preview(reply, expected):
 @pytest.mark.parametrize("result, final", [("replied", "done"), ("error", "error"), (None, "idle")])
 def test_status_follows_the_interactive_turn(tmp_path, monkeypatch, result, final):
     monkeypatch.setenv("OPENAI_API_KEY", "fake-test-key")
-    monkeypatch.setenv("HC_TERMINAL_ID", "test-terminal")
+    monkeypatch.setattr(ui.sys.stdout, "isatty", lambda: False)
     states = []
     report = ui.Interactive.report_agent_status
 
     def observe(app, state, summary=""):
-        # Driver has no real terminal, even under a Herdr-launched pytest.
         assert app._status_output is None
         states.append((state, summary))
         report(app, state, summary)
