@@ -7,6 +7,7 @@ under `⎿`, edits as coloured diffs, and the model's context edits. Interactive
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import difflib
 import json
@@ -1808,11 +1809,12 @@ class Interactive:
 
         def work() -> None:
             state: Literal["done", "idle", "error"] = "error"
+            summary = ""
             try:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    state = self.send(message, attached)
+                    state, summary = self.send(message, attached)
                     if state != "done":
                         break
                     attached = []
@@ -1828,7 +1830,7 @@ class Interactive:
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
-                    self.report_agent_status(state)
+                    self.report_agent_status(state, summary)
                     self.busy = False
                 self.refresh()
 
@@ -1878,12 +1880,21 @@ class Interactive:
             self.refresh()
             return self.queued.pop()
 
-    def report_agent_status(self, state: Literal["idle", "working", "done", "blocked", "error", "clear"]) -> None:
+    def report_agent_status(self, state: Literal["idle", "working", "done", "blocked", "error", "clear"],
+                            summary: str = "") -> None:
         """OSC 7501 reports to herdr-core, outside the screen log and the conversation."""
         output = self._status_output
         if output is not None:
+            payload = f"state={state}"
+            if summary:
+                plain = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", ESCAPES.sub("", summary))
+                preview = session.clip_title(" ".join(plain.split()), limit=160)
+                if preview:
+                    # OSC 7501 expects UTF-8 text fields encoded in base64, not literal text after msg=.
+                    encoded = base64.b64encode(preview.encode("utf-8", errors="replace")).decode("ascii")
+                    payload += f":msg={encoded}"
             with contextlib.suppress(OSError):
-                output.write(f"\x1b]7501;state={state}\x1b\\")
+                output.write(f"\x1b]7501;{payload}\x1b\\")
                 output.flush()
 
     def notify(self, elapsed: float, status: str) -> None:
@@ -1905,8 +1916,9 @@ class Interactive:
             app.invalidate()
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> Literal["done", "idle", "error"]:
-        """Run one turn (in the working thread) and return the resulting agent state."""
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None
+             ) -> tuple[Literal["done", "idle", "error"], str]:
+        """Run one turn (in the working thread) and return its status and successful reply, if any."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
 
@@ -1945,21 +1957,21 @@ class Interactive:
             self.wait_stage(cut=True)
             self.renderer.interrupted()
             self.return_pending()
-            return "idle"
+            return "idle", ""
         except SessionBusy as exc:
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(str(exc), style="err"))
-            return "error"
+            return "error", ""
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
-            return "error"
+            return "error", ""
         ready.wait()
         self.agent.tools_gate = None
         if self.snaps.disabled and not self.snap_warned:
@@ -1987,7 +1999,7 @@ class Interactive:
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
                                  "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
-        return "done" if status in ("replied", "done") else "error"
+        return ("done", summary) if status in ("replied", "done") else ("error", "")
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
     def set_session_config(self, key: str, value: Any) -> None:

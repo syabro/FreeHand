@@ -7,7 +7,7 @@ All notable changes to Freehand are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
-- Interactive Freehand reports agent status via OSC 7501 in Herdr, so Herdr can show when it is working or done.
+- Interactive Freehand reports agent status and a short reply preview via OSC 7501 in Herdr.
 - Linux x86_64 RPM desktop packages for installation with dnf on Fedora, built and published alongside AppImage and deb.
 
 ### Fixed
