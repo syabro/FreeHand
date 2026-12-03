@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TextIO
 
 from rich import box
 from rich._loop import loop_first
@@ -1217,6 +1217,7 @@ class Interactive:
         self.prompt: tui.InputArea | None = None
         self.worker: threading.Thread | None = None
         self.busy = False
+        self._status_output: TextIO | None = None
         self.stopping = False
         self.quit_requested = False
         self.turns_started = 0
@@ -1578,6 +1579,9 @@ class Interactive:
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
         try:
+            if self.log is not None and os.environ.get("HC_TERMINAL_ID"):
+                self._status_output = sys.stdout
+            self.report_agent_status("idle")
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
                 try:
@@ -1586,6 +1590,9 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            with self.queue_lock:
+                self.report_agent_status("clear")
+                self._status_output = None
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1622,7 +1629,7 @@ class Interactive:
             while True:
                 if self.setup_due:                      # nothing to sign a request with: offer the ways to get it
                     self.setup_due = False
-                    self.login()
+                    self.login_required()
                     continue
                 prefill, self.prefill = self.prefill, ""
                 try:
@@ -1720,7 +1727,7 @@ class Interactive:
             return None
         if not self.busy and session.credentials_problem(self.agent.cfg):
             self.prefill = text                       # the message waits in the input while the person signs in
-            if self.login():
+            if self.login_required():
                 self.say("Your message is back in the input: Enter sends it.", "dim")
             return None
         model_text, images, labels, problems = self.compose(model_text or text)
@@ -1797,13 +1804,16 @@ class Interactive:
         self.turns_started += 1
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
+        self.report_agent_status("working")
 
         def work() -> None:
+            state: Literal["done", "idle", "error"] = "error"
             try:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    if not self.send(message, attached):
+                    state = self.send(message, attached)
+                    if state != "done":
                         break
                     attached = []
                     with self.queue_lock:
@@ -1818,6 +1828,7 @@ class Interactive:
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
+                    self.report_agent_status(state)
                     self.busy = False
                 self.refresh()
 
@@ -1867,6 +1878,14 @@ class Interactive:
             self.refresh()
             return self.queued.pop()
 
+    def report_agent_status(self, state: Literal["idle", "working", "done", "blocked", "error", "clear"]) -> None:
+        """OSC 7501 reports to herdr-core, outside the screen log and the conversation."""
+        output = self._status_output
+        if output is not None:
+            with contextlib.suppress(OSError):
+                output.write(f"\x1b]7501;state={state}\x1b\\")
+                output.flush()
+
     def notify(self, elapsed: float, status: str) -> None:
         """After a turn longer than 30 s: the terminal bell, or a macOS notification with "notify": "system"."""
         mode = str(session.load_settings().get("notify", "bell"))
@@ -1886,8 +1905,8 @@ class Interactive:
             app.invalidate()
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
-        """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> Literal["done", "idle", "error"]:
+        """Run one turn (in the working thread) and return the resulting agent state."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
 
@@ -1926,21 +1945,21 @@ class Interactive:
             self.wait_stage(cut=True)
             self.renderer.interrupted()
             self.return_pending()
-            return False
+            return "idle"
         except SessionBusy as exc:
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(str(exc), style="err"))
-            return False
+            return "error"
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
-            return False
+            return "error"
         ready.wait()
         self.agent.tools_gate = None
         if self.snaps.disabled and not self.snap_warned:
@@ -1968,7 +1987,7 @@ class Interactive:
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
                                  "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
-        return status in ("replied", "done")
+        return "done" if status in ("replied", "done") else "error"
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
     def set_session_config(self, key: str, value: Any) -> None:
@@ -2423,6 +2442,13 @@ class Interactive:
         return {k: self.agent.cfg.get(k) for k in PERMISSION_KEYS if k in self.agent.cfg}
 
     # ---- signing in and out ---------------------------------------------------------------------------------------- #
+    def login_required(self) -> bool:
+        self.report_agent_status("blocked")
+        try:
+            return self.login()
+        finally:
+            self.report_agent_status("idle")
+
     def login(self) -> bool:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
